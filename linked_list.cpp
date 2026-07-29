@@ -2,25 +2,116 @@
 #include <string>
 #include <atomic>
 #include <memory>
+#include <vector>
+#include <optional>
 
 template <typename T>
 struct Node {
 	T val;
 	std::atomic<Node*> next;
+	std::atomic<bool> active = true;
 
-	Node() noexcept : val(T{}), next(nullptr) {}
 	Node(T val_) noexcept : val(val_), next(nullptr) {}
+
+	bool use_if_inactive() {
+		bool is_active = active.load();
+		if (!is_active) {
+			return active.compare_exchange_weak(is_active, true);
+		}
+		return false;
+	}
+
+	void deactivate() {
+		active.store(false);
+	}
 };
+
+template <typename U>
+class HazardPointer {
+	using queue_node_t = Node<U>*; // pointer
+	using hazard_pointers_t = std::vector<queue_node_t>; // vector of pointers
+	using retirees_t = std::vector<queue_node_t>; // vector of pointers
+
+	private:
+	
+	public:
+		hazard_pointers_t hazard_pointers;
+		retirees_t retirees;
+
+		// node containing vector of pointers
+		Node<hazard_pointers_t>* node{hazard_pointers};
+
+		// head for read, tail for O(1) append
+		static std::atomic<Node<hazard_pointers_t>*> head = nullptr;
+		static std::atomic<Node<hazard_pointers_t>*> tail = nullptr;
+
+		HazardPointer() {
+			hazard_pointers.reserve(2); // optimize n push backs
+
+			Node<hazard_pointers_t> expected_head = head.load();
+			if (!expected_head) {
+				if (head.compare_exchange_strong(expected_head, node)) {
+					tail.compare_exchange_strong(expected_head, head);
+				};
+			} else {
+				Node<hazard_pointers_t> expected_tail;
+				Node<hazard_pointers_t> expected_next;
+
+				bool append = false;
+				while (!append) {
+					expected_tail = tail.load();
+					if (!expected_tail) {
+						// head is written but tail is not written
+						// help update tail to head
+						tail.compare_exchange_strong(expected_tail, head);
+						continue;
+					}
+					expected_next = expected_tail->next;
+					if (!expected_next) {
+						if (!expected_tail->next.compare_exchange_stromg(expected_next, node)) {
+							// help update tail if old tail next is written but tail is still old tail (tail not updated)
+							tail.compare_exchange_strong(expected_tail, expected_next);
+							continue;
+						}
+						append = true;
+					} else {
+						tail.compare_exchange_strong(expected_tail, expected_next);
+					}
+				}
+				tail.compare_exchange_strong(expected_tail, node);
+			}
+		}
+
+		void protect(Node<U>& queue_node) {
+			hazard_pointers.push_back(&queue_node);
+		}
+
+		void protect(const Node<U>*& queue_node) {
+			hazard_pointers.push_back(queue_node);
+		}
+
+		void reset(const Node<U>*& queue_node) {
+			std::erase(hazard_pointers, queue_node);
+		}
+
+
+
+
+};
+
 
 template <typename U>
 class Queue {
 	private:
 		using node_t = Node<U>*;
 
-		std::atomic<node_t> head{new Node<U>()};
-		std::atomic<node_t> tail{head.load()};
+		std::atomic<node_t> head;
+		std::atomic<node_t> tail;
+
 
 	public:
+		Queue(U dummy_val) : head(new Node<U>(dummy_val)), tail(head.load()) {}
+
 		~Queue() {
 			node_t curr = head.load();
 
