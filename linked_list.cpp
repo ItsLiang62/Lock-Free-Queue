@@ -30,32 +30,38 @@ template <typename U>
 class HazardPointer {
 	using queue_node_t = Node<U>*; // pointer
 	using hazard_pointers_t = std::vector<queue_node_t>; // vector of pointers
-	using retirees_t = std::vector<queue_node_t>; // vector of pointers
 
 	private:
 	
 	public:
-		hazard_pointers_t hazard_pointers;
-		retirees_t retirees;
-
-		// node containing vector of pointers
-		Node<hazard_pointers_t>* node{hazard_pointers};
-
 		// head for read, tail for O(1) append
-		static std::atomic<Node<hazard_pointers_t>*> head = nullptr;
-		static std::atomic<Node<hazard_pointers_t>*> tail = nullptr;
+		std::atomic<Node<hazard_pointers_t>*> head = nullptr;
+		std::atomic<Node<hazard_pointers_t>*> tail = nullptr;
 
-		HazardPointer() {
+		Node<hazard_pointers_t>* get_node() noexcept {
+
+			// try recycle node
+			Node<hazard_pointers_t>* node = head.load();
+			while (node) {
+				if (node->use_if_inactive()) {
+					return node;
+				}
+				node = node->next;
+			}
+
+			// create new node
+			hazard_pointers_t hazard_pointers;
 			hazard_pointers.reserve(2); // optimize n push backs
+			node = new Node<hazard_pointers_t>(hazard_pointers);
 
-			Node<hazard_pointers_t> expected_head = head.load();
+			Node<hazard_pointers_t>* expected_head = head.load();
 			if (!expected_head) {
 				if (head.compare_exchange_strong(expected_head, node)) {
 					tail.compare_exchange_strong(expected_head, head);
 				};
 			} else {
-				Node<hazard_pointers_t> expected_tail;
-				Node<hazard_pointers_t> expected_next;
+				Node<hazard_pointers_t>* expected_tail;
+				Node<hazard_pointers_t>* expected_next;
 
 				bool append = false;
 				while (!append) {
@@ -80,18 +86,35 @@ class HazardPointer {
 				}
 				tail.compare_exchange_strong(expected_tail, node);
 			}
+
+			return node;
 		}
 
-		void protect(Node<U>& queue_node) {
-			hazard_pointers.push_back(&queue_node);
+		~HazardPointer() {
+			Node<hazard_pointers_t>* curr = head.load();
+			while (curr) {
+				Node<hazard_pointers_t>* next = curr->next;
+				delete curr;
+				curr = next;
+			}
 		}
 
-		void protect(const Node<U>*& queue_node) {
-			hazard_pointers.push_back(queue_node);
+		bool protect(Node<U>& queue_node, Node<hazard_pointers_t>*const& node) {
+			if (!node) return false;
+			node->val.push_back(&queue_node);
+			return true;
 		}
 
-		void reset(const Node<U>*& queue_node) {
-			std::erase(hazard_pointers, queue_node);
+		bool protect(Node<U>*const& queue_node, Node<hazard_pointers_t>*const& node) {
+			if (!queue_node || !node) return false;
+			node->val.push_back(queue_node);
+			return true;
+		}
+
+		bool reset(Node<U>*const& queue_node, Node<hazard_pointers_t>*const& node) {
+			if (!queue_node || !node) return false;
+			std::erase(node->val, queue_node);
+			return true;
 		}
 
 
