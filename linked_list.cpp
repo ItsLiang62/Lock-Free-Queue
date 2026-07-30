@@ -5,13 +5,21 @@
 #include <vector>
 #include <optional>
 
+constexpr size_t MAX_HAZARD_POINTERS_PER_THREAD = 3;
+constexpr size_t HP_ENQUEUE_EXPECTED_TAIL_IDX = 0;
+constexpr size_t HP_DEQUEUE_EXPECTED_HEAD_IDX = 1;
+constexpr size_t HP_DEQUEUE_EXPECTED_NEXT_IDX = 2;
+
+std::atomic<int> num_threads{1};
+
 template <typename T>
 struct Node {
-	T val;
-	std::atomic<Node*> next;
-	std::atomic<bool> active = true;
+	T val{};
+	std::atomic<Node*> next{nullptr};
+	std::atomic<bool> active{true};
 
-	Node(T val_) noexcept : val(val_), next(nullptr) {}
+	Node() noexcept = default;
+	Node(T val_) noexcept : val(val_) {}
 
 	bool use_if_inactive() {
 		bool is_active = active.load();
@@ -29,7 +37,7 @@ struct Node {
 template <typename U>
 class HazardPointer {
 	using queue_node_t = Node<U>*; // pointer
-	using hazard_pointers_t = std::vector<queue_node_t>; // vector of pointers
+	using hazard_pointers_t = std::array<std::atomic<queue_node_t>, MAX_HAZARD_POINTERS_PER_THREAD>; // array of atomic pointers
 
 	private:
 	
@@ -50,8 +58,7 @@ class HazardPointer {
 			}
 
 			// create new node
-			hazard_pointers_t hazard_pointers;
-			hazard_pointers.reserve(2); // optimize n push backs
+			hazard_pointers_t hazard_pointers{};
 			node = new Node<hazard_pointers_t>(hazard_pointers);
 
 			Node<hazard_pointers_t>* expected_head = head.load();
@@ -72,9 +79,9 @@ class HazardPointer {
 						tail.compare_exchange_strong(expected_tail, head);
 						continue;
 					}
-					expected_next = expected_tail->next;
+					expected_next = expected_tail->next.load();
 					if (!expected_next) {
-						if (!expected_tail->next.compare_exchange_stromg(expected_next, node)) {
+						if (!expected_tail->next.compare_exchange_strong(expected_next, node)) {
 							// help update tail if old tail next is written but tail is still old tail (tail not updated)
 							tail.compare_exchange_strong(expected_tail, expected_next);
 							continue;
@@ -99,26 +106,50 @@ class HazardPointer {
 			}
 		}
 
-		bool protect(Node<U>& queue_node, Node<hazard_pointers_t>*const& node) {
-			if (!node) return false;
-			node->val.push_back(&queue_node);
+		static bool protect(queue_node_t const& queue_node, const size_t& idx, Node<hazard_pointers_t>*const& node) {
+			if (idx >= MAX_HAZARD_POINTERS_PER_THREAD || !queue_node || !node) return false;
+			node->val[idx].store(queue_node);
 			return true;
 		}
 
-		bool protect(Node<U>*const& queue_node, Node<hazard_pointers_t>*const& node) {
-			if (!queue_node || !node) return false;
-			node->val.push_back(queue_node);
+		static bool reset(const size_t& idx, Node<hazard_pointers_t>*const& node) {
+			if (idx >= MAX_HAZARD_POINTERS_PER_THREAD || !node) return false;
+			node->val[idx].store(queue_node_t());
 			return true;
 		}
 
-		bool reset(Node<U>*const& queue_node, Node<hazard_pointers_t>*const& node) {
-			if (!queue_node || !node) return false;
-			std::erase(node->val, queue_node);
-			return true;
+		static queue_node_t get_queue_node_at(const size_t& idx, Node<hazard_pointers_t>*const& node) {
+			return node->val[idx];
 		}
 
 
-
+		static bool retire(const queue_node_t& queue_node, std::vector<queue_node_t>& retirees) {
+			if (!queue_node) return false;
+			retirees.push_back(queue_node);
+			if (retirees.size() >= num_threads.load() * MAX_HAZARD_POINTERS_PER_THREAD * 2) {
+				// trigger scan and cleanup
+				std::unordered_set<queue_node_t> to_delete;
+				for (const queue_node_t& n : retirees) {
+					Node<hazard_pointers_t>* curr = head;
+					bool in_use = false;
+					while (curr) {
+						if (curr->active.load()) {
+							for (size_t i=0; i<MAX_HAZARD_POINTERS_PER_THREAD; i++) {
+								if (curr->val[i].load() == n) {
+									in_use = true;
+									break;
+								}
+							}
+						}
+						curr = curr->next;
+					}
+					if (!in_use) {
+					}
+				}
+				std::erase_if(retirees, )
+			}
+			return true;
+		}
 
 };
 
@@ -127,6 +158,7 @@ template <typename U>
 class Queue {
 	private:
 		using node_t = Node<U>*;
+		using hazard_pointers_t = std::array<std::atomic<node_t>, MAX_HAZARD_POINTERS_PER_THREAD>;
 
 		std::atomic<node_t> head;
 		std::atomic<node_t> tail;
@@ -145,12 +177,19 @@ class Queue {
 			}
 		}
 
-		void enqueue(const U& val) {
+		void enqueue(const U& val, Node<hazard_pointers_t>*const& hp_node) {
 			node_t new_node = new Node<U>(val);
 			bool enqueued = false;
 			while (!enqueued) {
 				enqueued = true;
-				node_t expected_tail = tail.load();
+				if (HazardPointer<U>::protect(tail.load(), HP_ENQUEUE_EXPECTED_NEXT_IDX, hp_node)) {
+					expected_tail = HazardPointer<U>::get_queue_node_at(HP_ENQUEUE_EXPECTED_NEXT_IDX, hp_node);
+					if (tail.load() != expected_tail) {
+						HazardPointer.reset(HP_ENQUEUE_EXPECTED_NEXT_IDX, hp_node);
+						enqueued = false;
+						continue;
+					}
+				}
 				node_t expected_next = expected_tail->next.load();
 
 				if (expected_next == nullptr) {
@@ -173,10 +212,34 @@ class Queue {
 			}
 		} 
 
-		bool dequeue(U& out_val) {
+		bool dequeue(U& out_val, Node<hazard_pointers_t>*const& hp_node, std::vector<node_t>& retirees) {
 			while (true) {
-				node_t expected_head = head.load();
-				node_t expected_next = expected_head->next.load();
+				node_t expected_head;
+				node_t expected_next;
+				if (HazardPointer<U>::protect(head.load(), HP_DEQUEUE_EXPECTED_HEAD_IDX, hp_node)) {
+					expected_head = HazardPointer<U>::get_queue_node_at(HP_DEQUEUE_EXPECTED_HEAD_IDX, hp_node);
+					// expected head is now safe from deletion
+					if (head.load() != expected_head) {
+					// expected head dequeued (deletion next step if not registered as hazard pointer)
+					// if it happened before announce as hazard pointer, its deleted
+					// if it happened after, its not deleted, but its not updated head anyway
+						HazardPointer<U>::reset(HP_DEQUEUE_EXPECTED_HEAD_IDX, hp_node);
+						continue;
+					};
+				} else {
+					return false;
+				}
+				
+				if (HazardPointer<U>::protect(expected_head->next.load(), HP_DEQUEUE_EXPECTED_NEXT_IDX, hp_node)) {
+					expected_next = HazardPointer<U>::get_queue_node_at(HP_DEQUEUE_EXPECTED_NEXT_IDX, hp_node);
+					if (expected_head->next.load() != expected_next) {
+						HazardPointer<U>::reset(HP_DEQUEUE_EXPECTED_NEXT_IDX, hp_node);
+						continue;
+					};
+				} else {
+					return false;
+				}
+
 				node_t expected_tail = tail.load();
 
 				if (expected_head == expected_tail) {
@@ -190,7 +253,7 @@ class Queue {
 				out_val = expected_next->val;
 				// no dequeue can occur until here
 				if (head.compare_exchange_strong(expected_head, expected_next)) {
-					delete expected_head;
+					HazardPointer<U>::retire(expected_head, retirees);
 					return true;
 				};
 			}
